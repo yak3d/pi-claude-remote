@@ -114,28 +114,47 @@ every extension's `ctx.ui` resolves to the same runner-owned object, a plain obj
 methods, and every dialog accepts an `AbortSignal`. So while `/rc` is on, the dialog broker replaces
 `select` / `confirm` / `input` / `editor` on that object. Each wrapped call:
 
-1. Shows the terminal dialog with a signal merged into the caller's own, and mirrors the dialog to
-   the app at the same time.
-2. Settles from whichever answer arrives first. Then it aborts the terminal dialog or retracts the
-   app prompt, and returns the value in the shape the caller expects.
+1. Shows the terminal dialog with a fresh signal merged into the caller's own
+   (`AbortSignal.any`), and mirrors the dialog to the app at the same time.
+2. Settles from whichever answer arrives first.
+   - If the app wins, it aborts the terminal dialog. pi resolves the aborted dialog with its cancel
+     value (`false` / `undefined`), which is ignored.
+   - If the terminal wins, it retracts the app prompt. The caller's own `timeout` and `signal` count
+     as terminal answers, so their behavior is unchanged.
 
 How a dialog appears in the app:
-- **`confirm`** → native allow/deny card: an outbound `can_use_tool` control request answered by the
-  inbound `control_response`. If exactly one tool call is executing, the card names that call's
-  `toolCallId`, tool and input. Otherwise it carries the dialog's title and message.
-- **`select` / `input` / `editor`** → an assistant message listing the choices or asking for text. The
-  next app reply answers it (a number or an option's text for `select`), instead of being sent as a
-  prompt.
+- **`confirm`** → native allow/deny card: an outbound `can_use_tool` control request, answered by
+  the inbound `control_response` (`behavior`). If exactly one tool call is executing (tracked from
+  `tool_execution_start`/`end`), the card uses that call's `toolCallId`, tool name and input, as with
+  a permission gate. Otherwise `tool_name` is the dialog title and `input` is `{message}`, which
+  renders readably.
+- **`select`** → the app's native option picker: `can_use_tool` for `tool_name: "AskUserQuestion"`
+  with `input.questions = [{question: title, header, multiSelect: false, options: [{label}]}]`. The
+  answer comes back as `updatedInput.answers[title]`, the chosen label.
+- **`input` / `editor`** → an assistant message asking for text. The next app reply answers it
+  instead of being sent as a prompt.
+- **Retraction**: a `{type: "control_cancel_request", request_id}` removes a pending card from the
+  app (the same message Claude Code sends). A chat-style prompt gets a follow-up message saying it
+  was answered in the terminal.
 - **`custom()`** (TUI components) can't be mirrored. The app is told pi is waiting at the terminal,
   using the title from `ui_prompt_start`.
+
+`editor()` is the exception: it takes no `AbortSignal`, so when the app wins, the terminal editor
+would stay open as an orphan. The broker closes it by injecting an Escape keypress into pi's stdin.
+It does this only while that editor's own call is still unsettled, because a stray Escape would abort
+pi's running agent instead.
 
 Off restores the original methods. If pi replaces its UI object (`setUIContext`), the patch is lost
 along with it, so the broker re-checks before each mirror.
 
-*Risks:* this depends on pi internals (the shared object and how its methods are spread), not a
-public API, and has to be re-checked on pi upgrades (verified on pi 1.5.2). *Unconfirmed:* whether a
-card can be retracted once the terminal answers first (Claude Code's `control_cancel_request`), and
-how the app renders a card that isn't tied to a tool call.
+Verified by a dialog spike on pi 1.5.2 (2026-11-30): in the TUI against a fake remote (interception
+across extensions, dismissal both ways, caller timeout and signal, unwrap on off), and live in the
+Claude app (untied confirm card, `AskUserQuestion` picker, input by reply, retraction).
+
+*Risks:* this depends on pi internals (the shared object, its writable methods, and Escape closing
+the editor), not a public API, so it has to be re-checked on pi upgrades. *Unconfirmed:* a
+tool-tied card raised from inside a real `tool_call` gate. The card shape was proven in the first
+spike; the attribution logic is local.
 
 ## Invariants
 

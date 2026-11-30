@@ -42,9 +42,9 @@ Anthropic credential, so none of them connect.
 - **Model switching from the app:** choosing a model in the app's picker switches pi to the matching
   model it can use. If there is no match, pi keeps its model and the app shows a warning.
 - **Every pi dialog is mirrored**, so pi never sits blocked while you are away. A yes/no `confirm`
-  (e.g. an extension gating a tool call) uses the app's native allow/deny card. A `select` or `input`
-  is posted as a chat message listing the choices, and the next reply in the app answers it, by number
-  or by text. Whichever answer arrives first, terminal or app, wins.
+  (e.g. an extension gating a tool call) uses the app's native allow/deny card. A `select` uses the
+  app's native option picker. An `input` or `editor` is posted as a chat message, and the next reply
+  in the app answers it. Whichever answer arrives first, terminal or app, wins.
 - **Manual and per-run:** Remote Control is off whenever pi starts, restarts or resumes a session,
   until `/rc` is run again. Nothing reconnects on its own.
 - **Never harms pi:** if sign-in fails, the bridge can't start, or it drops mid-session, you get a
