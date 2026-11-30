@@ -16,3 +16,5 @@ Local patches, each marked `PATCH(pi-remote-claude)` in the source:
    `SDKControlCancelRequest`, because the worker sends permission and question cards and retracts them.
 5. `codeSessionApi.ts` / `bridge.ts`: `archiveCodeSession()` and `Bridge.archive()` (stop, then
    `POST /v1/code/sessions/{id}/archive`).
+6. `bridge.ts`: a `BridgeOptions.initializeResponse` hook merges host fields (such as `models`) into
+   the auto-acknowledged `initialize` reply.

@@ -39,8 +39,9 @@ Anthropic credential, so none of them connect.
 - **Prompts from the app** behave as if typed in pi's terminal. While pi is busy they steer the
   current run at the next tool boundary. `/commands`, skills and prompt templates run as pi commands.
   The app's Stop button aborts pi's current turn.
-- **Model switching from the app:** choosing a model in the app's picker switches pi to the matching
-  model it can use. If there is no match, pi keeps its model and the app shows a warning.
+- **Model sync with the app:** the app's model picker shows pi's current model and offers pi's
+  models. Choosing one there switches pi. If there is no match, pi keeps its model and the app shows
+  a warning. Opening a session never changes pi's model.
 - **Every pi dialog is mirrored**, so pi never sits blocked while you are away. A yes/no `confirm`
   (e.g. an extension gating a tool call) uses the app's native allow/deny card. A `select` uses the
   app's native option picker. An `input` or `editor` is posted as a chat message, and the next reply

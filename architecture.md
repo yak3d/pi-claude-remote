@@ -43,14 +43,17 @@ flowchart LR
 | **dialog broker** | Mirroring every `select`/`confirm`/`input`/`editor` dialog and settling it from whichever side answers first. | lib |
 | **vendor/claude-remote-lib** | The wire protocol only. It knows nothing about pi. | (none) |
 
-The edges point one way. Parts never import `entry`, and only the controller creates or destroys the
-bridge.
+Each part is one file under `src/` (entry is `index.ts`). The pure pi → wire translation that
+outbound uses lives in `wire.ts`, so it can be unit-tested without pi. The edges point one way. Parts
+never import `entry`, and only the controller creates or destroys the bridge.
 
 ## Lifecycle
 
 - `/rc [name]` → **connecting**: auth reads the token, the lib creates the session and opens the
-  stream, and outbound replays the active branch. Only then → **on**: the footer turns on and the
-  claude.ai/code link and QR code are printed.
+  stream, and outbound announces pi's state and then replays the active branch. Only then → **on**:
+  the footer shows `RC ●`, and a widget above the editor shows the claude.ai/code link and QR code
+  until the first app message arrives. The widget is a component, because pi caps string-list
+  widgets at 10 lines.
 - **on → off**, by `/rc` → disconnect, a bridge failure, or pi's `session_shutdown` (quit, `/new`,
   `/resume`, `/fork`, `/reload`). Off means: restore the original `ctx.ui` methods, archive the
   session (`POST /v1/code/sessions/{id}/archive`), stop the lib, and update the footer. Each step is
@@ -73,24 +76,40 @@ naturally.
 
 ### Wire library: vendored with local fixes
 
-`claude-remote-lib` is copied into `vendor/`, with `UPSTREAM.md` recording the source commit and our
-patches. The spike (2026-11-30) proved the protocol against production but found that `Bridge.start()`
-never resolves (the SSE read loop is awaited, so the heartbeat never starts). Our patches: run the read
-loop in the background, add `archive()`, and type `control_request` as an outbound message.
+`claude-remote-lib` is copied into `vendor/`. `vendor/claude-remote-lib/UPSTREAM.md` records the
+source commit and every patch, and each patch is marked `PATCH(pi-remote-claude)` in the source. Two of
+the patches are what make containment hold:
+- `Bridge.start()` never resolved, because the SSE read loop was awaited and the heartbeat never
+  started.
+- `reconnect()` reset its attempt counter before retrying, so a dead stream retried forever and the
+  disconnect was never reported. `test/transport.test.ts` guards this; a mutation check confirmed the
+  test fails on upstream's code.
+
+The other patches add fail-fast first open, `archive()`, outbound control-request types, and an
+`initialize` hook.
 
 ### Outbound: pi's transcript is the source of truth
 
 - **History replay:** on connect, the active branch (`sessionManager.buildContextEntries()`, with
   compaction applied) is sent as completed `user` / `assistant` / `tool_result` messages, before any
   live traffic.
+- **Model sync:** pi announces its state with a Claude Code-style `system/init` message (`model`,
+  `cwd`, `tools`, `slash_commands`), on connect and again on every pi `model_select`. Without it,
+  the app syncs its *own* default model into the session, and a fresh session silently switched pi
+  to Opus in live testing.
 - **Streaming:** `message_update` events are translated into Anthropic-style `stream_event` frames
-  (`message_start` → `content_block_*` → `message_stop`). On `message_end`, the completed `assistant`
-  message is sent with the **same message id**, so the app replaces the stream instead of
-  duplicating it (verified in the spike).
+  (`message_start` → `content_block_*` → `message_stop`) with **incremental** `text_delta`s, which
+  were verified to render live. On `message_end`, the completed `assistant` message is sent with the
+  **same message id**, so the app replaces the stream instead of duplicating it. Text blocks are
+  clipped at 40k characters, and unsupported or oversized images become a short note.
 - **Tool cards:** pi's `toolCallId` is used as the wire `tool_use` id everywhere: the assistant's
   `tool_use` block, the `tool_result`, and any approval card for that call.
 - **Run state:** `agent_start` → `running`; `agent_settled` → a `result` message, then `idle`; an open
   mirrored dialog → `requires_action`.
+- **Closing app turns:** the app shows a turn as running until it receives a `result`. An app message
+  that starts no model run (a `/command`, a dialog reply) would otherwise spin forever. So when an app
+  message arrives while pi is idle, the controller closes the turn itself once pi has stayed idle with
+  no dialog open for about 0.6 s. A run that does start closes its own turn.
 - **Echo rule:** a user message that came from the app is not mirrored back, because the app already
   shows it. The inbound router records each injected prompt, and outbound drops the next matching pi
   user message. Prompts typed in the terminal are always mirrored.
@@ -101,11 +120,13 @@ loop in the background, add `archive()`, and type `control_request` as an outbou
   and templates run as if typed in pi. While pi is busy they are delivered with `deliverAs: "steer"`,
   the same as pressing Enter in pi's terminal mid-run. Image blocks pass through.
 - **Stop:** an `interrupt` control request → `ctx.abort()`.
-- **Model switch:** `set_model` is matched to a model pi can use. The current provider is preferred,
-  e.g. `claude-sdk/<id>`, then any provider in pi's scoped models. A match calls `pi.setModel()`; no
-  match leaves the model unchanged and posts a warning into the app session. *Unconfirmed:* the
-  identifiers the app sends (full ids or aliases), and whether the `initialize` reply must list pi's
-  Claude models for the app's picker to offer them.
+- **Model switch:** the `initialize` reply lists the current provider's available models as the
+  app's picker choices (`value` = pi's model id). The app sends `set_model` only while its selection
+  differs from the model the session last announced (see *Model sync*). That makes each `set_model`
+  a real choice. It is resolved to a usable pi model: exact id first, with suffixes like `[1m]`
+  stripped, else the newest model of an alias family, preferring the current provider. A match calls
+  `pi.setModel()`, whose `model_select` re-announces the model and stops the re-sends. A value equal
+  to the current model does nothing. No match keeps the model and posts a warning to the app.
 
 ### Dialogs: wrap the shared `ctx.ui`, race both sides
 
@@ -130,7 +151,9 @@ How a dialog appears in the app:
   renders readably.
 - **`select`** → the app's native option picker: `can_use_tool` for `tool_name: "AskUserQuestion"`
   with `input.questions = [{question: title, header, multiSelect: false, options: [{label}]}]`. The
-  answer comes back as `updatedInput.answers[title]`, the chosen label.
+  answer comes back as `updatedInput.answers[title]`, the chosen label. The picker is used only for
+  2–4 distinct options, the range Claude Code's question card is built for. Any other count falls
+  back to a numbered chat message, where an invalid reply is asked again.
 - **`input` / `editor`** → an assistant message asking for text. The next app reply answers it
   instead of being sent as a prompt.
 - **Retraction**: a `{type: "control_cancel_request", request_id}` removes a pending card from the
@@ -151,10 +174,13 @@ Verified by a dialog spike on pi 1.5.2 (2026-11-30): in the TUI against a fake r
 across extensions, dismissal both ways, caller timeout and signal, unwrap on off), and live in the
 Claude app (untied confirm card, `AskUserQuestion` picker, input by reply, retraction).
 
+Verified again end to end in the built extension: a real `tool_call` permission gate raised a
+tool-tied card ("bash: ls"), and Allow released the call.
+
 *Risks:* this depends on pi internals (the shared object, its writable methods, and Escape closing
-the editor), not a public API, so it has to be re-checked on pi upgrades. *Unconfirmed:* a
-tool-tied card raised from inside a real `tool_call` gate. The card shape was proven in the first
-spike; the attribution logic is local.
+the editor), not a public API, so it has to be re-checked on pi upgrades. *Known gap:* dialogs
+opened from an extension's keyboard *shortcut* get a fresh UI object from pi. They are not wrapped
+and stay terminal-only.
 
 ## Invariants
 
@@ -165,4 +191,6 @@ spike; the attribution logic is local.
   instead of opening a second one.
 - **Off is clean.** When off, there is no stream, no heartbeat, no patched `ctx.ui`, and no
   unarchived session we created.
-- **Secrets stay local.** Tokens and worker JWTs are never logged, persisted, or shown.
+- **Secrets stay local.** Tokens and worker JWTs are never logged, persisted, or shown. The opt-in
+  diagnostic log (`PI_REMOTE_CLAUDE_DEBUG=<file>`) records lifecycle events and wire message *types*
+  only, never content.

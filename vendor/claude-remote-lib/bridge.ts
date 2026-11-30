@@ -79,6 +79,8 @@ export type BridgeOptions = {
   handlers: BridgeHandlers
   /** Logger. Defaults to a no-op; pass console for visibility. */
   log?: (msg: string) => void
+  /** PATCH(pi-remote-claude): fields merged into the `initialize` reply (e.g. `models`). */
+  initializeResponse?: () => Record<string, unknown>
 }
 
 export class Bridge {
@@ -343,6 +345,7 @@ export class Bridge {
           models: [],
           account: {},
           pid: process.pid,
+          ...this.opts.initializeResponse?.(),
         })
         break
       case 'set_model':
