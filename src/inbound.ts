@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // Inbound router: app input → pi, as if typed in pi's terminal (architecture → Inbound).
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import type { SDKUserMessage } from "../vendor/claude-remote-lib/index.js";

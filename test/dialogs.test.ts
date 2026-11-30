@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 import { describe, expect, it, vi } from "vitest";
 import type { OutboundMessage, SDKControlResponse } from "../vendor/claude-remote-lib/index.js";
 import { DialogBroker, matchOption } from "../src/dialogs.js";

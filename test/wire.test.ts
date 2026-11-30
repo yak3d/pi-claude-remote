@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
 import { clip, MAX_TEXT_CHARS, messageToWire, StreamTranslator } from "../src/wire.js";

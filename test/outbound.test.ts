@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 import { describe, expect, it } from "vitest";
 import type { OutboundMessage } from "../vendor/claude-remote-lib/index.js";
 import { OutboundMirror, type RunState } from "../src/outbound.js";

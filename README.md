@@ -15,9 +15,11 @@ and model locally; the app is a remote window and keyboard.
 ## Install
 
 ```bash
-npm install            # once, for qrcode-terminal
-pi install /path/to/pi-remote-claude
+pi install git:github.com/yak3d/pi-claude-remote
 ```
+
+From a local checkout, run `npm install` there once (local packages don't get their dependencies
+installed), then `pi install /path/to/checkout`.
 
 ## Use
 
@@ -48,3 +50,16 @@ npm run typecheck
 
 The specs (`goal-and-requirements.md`, `architecture.md`) record the decisions. The vendored wire
 library's patches are listed in `vendor/claude-remote-lib/UPSTREAM.md`.
+
+## Disclaimer
+
+This is an unofficial, independent project, not affiliated with or endorsed by Anthropic or pi.
+Remote Control's protocol is undocumented and may change without notice. Using it from pi relies on
+your claude.ai account, and you are responsible for complying with Anthropic's terms for your plan.
+While `/rc` is on, your conversation, including tool calls and results, is sent to Anthropic.
+
+## License
+
+[GPL-3.0-only](LICENSE). `vendor/claude-remote-lib/` is
+[claude-remote-lib](https://github.com/clepdn/claude-remote-lib) by its authors, used under the MIT
+license ([`vendor/claude-remote-lib/LICENSE`](vendor/claude-remote-lib/LICENSE)), with local patches.

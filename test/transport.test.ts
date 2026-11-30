@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CCRTransport } from "../vendor/claude-remote-lib/transport.js";
 

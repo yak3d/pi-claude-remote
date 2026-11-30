@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // Pure translation from pi's transcript shapes to Remote Control wire messages (no I/O).
 import type {
 	AssistantMessage,

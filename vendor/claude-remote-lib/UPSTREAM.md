@@ -1,7 +1,9 @@
 # Vendored: claude-remote-lib
 
 - Source: https://github.com/clepdn/claude-remote-lib @ `8ee032b3e6907f7ca34bff0a5d508d03db63d2fe` (v0.2.0), `src/` only
-- License: MIT (per upstream `package.json`)
+- License: MIT, declared in upstream's `package.json`. Upstream ships no license file, so its terms
+  are reproduced in `LICENSE` here. The vendored files stay under MIT, and the rest of this
+  repository is GPL-3.0-only.
 - Why vendored: see `architecture` → *Wire library*.
 
 Local patches, each marked `PATCH(pi-remote-claude)` in the source:

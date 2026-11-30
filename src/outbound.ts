@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // Outbound mirror: pi's transcript and run state → the Remote Control session.
 import type { AssistantMessage, AssistantMessageEvent, UserMessage } from "@earendil-works/pi-ai";
 import type { OutboundMessage } from "../vendor/claude-remote-lib/index.js";

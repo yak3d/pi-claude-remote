@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // Entry: registers /rc and wires pi's lifecycle and transcript events to the controller.
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { RemoteControl } from "./controller.js";

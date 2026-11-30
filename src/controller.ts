@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // Controller: the off → connecting → on state machine and the one Remote Control session.
 import { appendFileSync } from "node:fs";
 import { basename } from "node:path";

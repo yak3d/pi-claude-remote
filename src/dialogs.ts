@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 // Dialog broker: while Remote Control is on, every pi dialog is raced between the terminal and the
 // app (architecture → Dialogs). Relies on pi internals: ctx.ui is one shared object with writable
 // dialog methods, verified on pi 1.5.2.

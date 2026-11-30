@@ -4,8 +4,16 @@
   "description": "Claude Code's /rc for pi: drive a running pi session from claude.ai/code or the Claude app.",
   "type": "module",
   "private": true,
-  "license": "MIT",
-  "keywords": ["pi-package"],
+  "license": "GPL-3.0-only",
+  "author": "yak3d",
+  "repository": {
+    "type": "git",
+    "url": "git+ssh://git@github.com/yak3d/pi-claude-remote.git"
+  },
+  "homepage": "https://github.com/yak3d/pi-claude-remote#readme",
+  "bugs": "https://github.com/yak3d/pi-claude-remote/issues",
+  "keywords": ["pi-package", "pi", "claude", "remote-control"],
+  "files": ["src", "vendor", "README.md", "LICENSE"],
   "pi": {
     "extensions": ["./src/index.ts"]
   },
