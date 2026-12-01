@@ -7,9 +7,12 @@ import { Container, Text } from "@earendil-works/pi-tui";
 import qrcode from "qrcode-terminal";
 import { Bridge, type OutboundMessage, type SDKControlResponse, type SDKUserMessage } from "../vendor/claude-remote-lib/index.js";
 import { readClaudeCodeToken } from "./auth.js";
+import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import { DialogBroker } from "./dialogs.js";
+import { type AskArgs, type AskResult, answerEnvelope, HostQuestions } from "./hostQuestions.js";
 import { InboundRouter, type ModelRef, resolveModel } from "./inbound.js";
 import { OutboundMirror, type ReplayEntry, type RunState } from "./outbound.js";
+import { ThinkRailHost } from "./thinkrail.js";
 
 export type RcState = "off" | "connecting" | "on";
 
@@ -19,6 +22,8 @@ const ARCHIVE_TIMEOUT_MS = 4_000;
 /** An app turn that started no model run (a command, a dialog reply) closes after pi is idle this long. */
 const TURN_IDLE_TICK_MS = 300;
 const TURN_IDLE_TICKS = 2;
+/** Fallback answer delivery waits this long for the stopped run to wind down. */
+const ABORT_SETTLE_MS = 10_000;
 
 /** `PI_REMOTE_CLAUDE_DEBUG=<file>`: lifecycle and wire message types only, never content or tokens. */
 function debug(event: string, data?: unknown): void {
@@ -44,8 +49,11 @@ export class RemoteControl {
 	private url: string | null = null;
 	/** Watches an app turn that may not start a model run (see closeAppTurnWhenIdle). */
 	private turnWatch: ReturnType<typeof setInterval> | null = null;
+	/** ThinkRail's RPC when pi runs inside ThinkRail (architecture → ThinkRail host), else null. */
+	private host: ThinkRailHost | null = null;
 	private readonly mirror: OutboundMirror;
 	private readonly dialogs: DialogBroker;
+	private readonly questions: HostQuestions;
 	private readonly inbound: InboundRouter;
 
 	constructor(private readonly pi: ExtensionAPI) {
@@ -55,9 +63,12 @@ export class RemoteControl {
 		};
 		this.mirror = new OutboundMirror(sink);
 		this.dialogs = new DialogBroker({ ...sink, restoreState: () => this.mirror.restoreState() });
+		this.questions = new HostQuestions({ ...sink, restoreState: () => this.mirror.restoreState() }, (id, result, args) =>
+			void this.deliverAnswer(id, result, args),
+		);
 		this.inbound = new InboundRouter({
 			isIdle: () => this.ctx?.isIdle() ?? true,
-			sendUserMessage: (content, options) => this.pi.sendUserMessage(content, options),
+			sendUserMessage: (content, options) => this.sendToPi(content, options),
 			consumeReply: text => this.dialogs.consumeReply(text),
 			expectEcho: text => this.mirror.expectEcho(text),
 			notice: text => this.mirror.notice(text),
@@ -82,6 +93,10 @@ export class RemoteControl {
 		return this.dialogs;
 	}
 
+	get questionPart(): HostQuestions {
+		return this.questions;
+	}
+
 	async connect(ctx: ExtensionContext, name: string): Promise<void> {
 		if (this.state !== "off") return;
 		this.state = "connecting";
@@ -96,8 +111,11 @@ export class RemoteControl {
 			handlers: {
 				onInboundMessage: (msg: SDKUserMessage) => this.guard(() => (debug("in:user"), this.onAppMessage(msg))),
 				onPermissionResponse: (resp: SDKControlResponse) =>
-					this.guard(() => (debug("in:control_response", resp.response.subtype), this.dialogs.onControlResponse(resp))),
-				onInterrupt: () => this.guard(() => (debug("in:interrupt"), this.ctx?.abort())),
+					this.guard(() => {
+						debug("in:control_response", resp.response.subtype);
+						if (!this.questions.onControlResponse(resp)) this.dialogs.onControlResponse(resp);
+					}),
+				onInterrupt: () => this.guard(() => (debug("in:interrupt"), this.interrupt())),
 				onSetModel: (model: string) => this.guard(() => (debug("in:set_model", model), void this.switchModel(model))),
 				onDisconnect: (reason: string) => void this.disconnect(`Remote Control connection lost (${reason}).`),
 			},
@@ -115,9 +133,13 @@ export class RemoteControl {
 			return;
 		}
 		if (this.bridge !== bridge) return; // disconnected while connecting
+		const host = await ThinkRailHost.connect(ctx.sessionManager.getSessionId()).catch(() => null);
+		if (this.bridge !== bridge) return void host?.close();
+		this.host = host;
+		if (host) host.onClose = () => void (this.host === host && ((this.host = null), debug("host_lost")));
 		this.state = "on";
 		this.url = `https://claude.ai/code/${(bridge.id ?? "").replace(/^cse_/, "session_")}`;
-		debug("on", { session: bridge.id, title });
+		debug("on", { session: bridge.id, title, host: host ? "thinkrail" : "pi" });
 		this.announce();
 		this.mirror.replay(ctx.sessionManager.buildContextEntries() as unknown as ReplayEntry[]);
 		if (!ctx.isIdle()) this.mirror.onAgentStart();
@@ -137,6 +159,9 @@ export class RemoteControl {
 		this.bridge = null;
 		this.url = null;
 		this.dialogs.uninstall();
+		this.questions.clear();
+		this.host?.close();
+		this.host = null;
 		const ui = this.ctx?.ui;
 		try {
 			ui?.setStatus(STATUS_KEY, undefined);
@@ -171,8 +196,57 @@ export class RemoteControl {
 	private onAppMessage(msg: SDKUserMessage): void {
 		this.ctx?.ui.setWidget(WIDGET_KEY, undefined);
 		const idle = this.ctx?.isIdle() ?? true;
-		this.inbound.onUserMessage(msg);
-		if (idle) this.closeAppTurnWhenIdle();
+		const sent = this.inbound.onUserMessage(msg);
+		if (idle) void Promise.resolve(sent).finally(() => this.closeAppTurnWhenIdle());
+	}
+
+	/** App input enters through ThinkRail's composer path when hosted, else as a pi user message. */
+	private async sendToPi(content: string | (TextContent | ImageContent)[], options: { deliverAs?: "steer"; expandPromptTemplates: true }): Promise<void> {
+		const host = this.host;
+		if (host?.alive) {
+			const text = typeof content === "string" ? content : content.flatMap(b => (b.type === "text" ? [b.text] : [])).join("\n");
+			const images = typeof content === "string" ? [] : content.filter((b): b is ImageContent => b.type === "image");
+			try {
+				await host.prompt(text, images);
+				return;
+			} catch (err) {
+				debug("host_prompt_failed", message(err));
+			}
+		}
+		this.pi.sendUserMessage(content, options);
+	}
+
+	private interrupt(): void {
+		const host = this.host;
+		if (host?.alive) void host.abort().catch(() => this.ctx?.abort());
+		else this.ctx?.abort();
+	}
+
+	/**
+	 * An app answer to a host question card. Inside ThinkRail it answers the card natively; otherwise
+	 * the waiting call can't be answered from here, so the run is stopped and the answers become the
+	 * next prompt, the way ThinkRail treats a chat reply.
+	 */
+	private async deliverAnswer(toolCallId: string, result: AskResult, args: AskArgs): Promise<void> {
+		const host = this.host;
+		if (host?.alive) {
+			try {
+				await host.respondToTool(toolCallId, result);
+				debug("answered", "thinkrail");
+				return;
+			} catch (err) {
+				debug("host_answer_failed", message(err));
+			}
+		}
+		const ctx = this.ctx;
+		if (!ctx) return;
+		ctx.abort();
+		const deadline = Date.now() + ABORT_SETTLE_MS;
+		while (!ctx.isIdle() && Date.now() < deadline) await new Promise(r => setTimeout(r, 100));
+		const text = answerEnvelope(args, result);
+		this.mirror.expectEcho(text);
+		this.pi.sendUserMessage(text);
+		debug("answered", "fallback");
 	}
 
 	/**

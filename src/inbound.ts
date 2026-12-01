@@ -43,7 +43,7 @@ export function resolveModel(requested: string, available: readonly ModelRef[], 
 
 export interface InboundDeps {
 	isIdle(): boolean;
-	sendUserMessage(content: string | (TextContent | ImageContent)[], options: { deliverAs?: "steer"; expandPromptTemplates: true }): void;
+	sendUserMessage(content: string | (TextContent | ImageContent)[], options: { deliverAs?: "steer"; expandPromptTemplates: true }): void | Promise<void>;
 	/** A pending dialog consumes the reply first. */
 	consumeReply(text: string): boolean;
 	expectEcho(text: string): void;
@@ -53,14 +53,15 @@ export interface InboundDeps {
 export class InboundRouter {
 	constructor(private readonly deps: InboundDeps) {}
 
-	onUserMessage(msg: SDKUserMessage): void {
+	/** Resolves once the message has been handed to pi (or rejected, which is reported to the app). */
+	async onUserMessage(msg: SDKUserMessage): Promise<void> {
 		const { text, images } = inboundContent(msg);
 		if (!text && images.length === 0) return;
 		if (images.length === 0 && this.deps.consumeReply(text)) return;
 		const content: string | (TextContent | ImageContent)[] = images.length ? [{ type: "text", text }, ...images] : text;
 		this.deps.expectEcho(text);
 		try {
-			this.deps.sendUserMessage(content, this.deps.isIdle() ? { expandPromptTemplates: true } : { deliverAs: "steer", expandPromptTemplates: true });
+			await this.deps.sendUserMessage(content, this.deps.isIdle() ? { expandPromptTemplates: true } : { deliverAs: "steer", expandPromptTemplates: true });
 		} catch (err) {
 			this.deps.notice(`⚠️ pi rejected the message: ${err instanceof Error ? err.message : String(err)}`);
 		}
