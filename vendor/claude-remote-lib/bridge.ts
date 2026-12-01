@@ -179,6 +179,7 @@ export class Bridge {
     if (this.stopping) return
     this.stopping = true
     this.refreshScheduler?.cancel()
+    await this.transport?.flush() // PATCH(pi-remote-claude): deliver queued writes first
     this.transport?.close()
     this.transport = null
     this.log('bridge stopped')

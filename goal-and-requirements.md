@@ -46,8 +46,16 @@ Anthropic credential, so none of them connect.
   (e.g. an extension gating a tool call) uses the app's native allow/deny card. A `select` uses the
   app's native option picker. An `input` or `editor` is posted as a chat message, and the next reply
   in the app answers it. Whichever answer arrives first, terminal or app, wins.
+- **Agent question cards are mirrored too.** When the agent asks with an `ask_user_question` card
+  (ThinkRail's question tool), every question appears in the app's native question card, including
+  descriptions and multi-select. Answering there answers the card. Replying in the app instead
+  releases it, and answering in the host first withdraws it from the app.
+- **Works inside ThinkRail chats.** ThinkRail runs pi in-process, so `/rc` works there too. App
+  messages, Stop and card answers go through ThinkRail itself, exactly as if typed or clicked in
+  ThinkRail.
 - **Manual and per-run:** Remote Control is off whenever pi starts, restarts or resumes a session,
-  until `/rc` is run again. Nothing reconnects on its own.
+  until `/rc` is run again. Nothing reconnects on its own. Settling the chat's workspace in ThinkRail
+  also turns it off, with a closing note in the app.
 - **Never harms pi:** if sign-in fails, the bridge can't start, or it drops mid-session, you get a
   warning, Remote Control turns off, and pi carries on normally.
 

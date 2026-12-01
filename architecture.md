@@ -26,21 +26,26 @@ flowchart LR
     Ctl --> Out["outbound mirror\npi events → wire"]
     Ctl --> In["inbound router\nwire → pi"]
     Ctl --> Dlg["dialog broker\nshared ctx.ui wrap"]
+    Ctl --> Q["host question cards\nask_user_question"]
+    Ctl --> TR["ThinkRail host\nlocal RPC client"]
     In --> Dlg
-    Out & In & Dlg --> Lib["vendor/claude-remote-lib\nCCR v2 bridge"]
+    Out & In & Dlg & Q --> Lib["vendor/claude-remote-lib\nCCR v2 bridge"]
   end
   Lib <-->|"HTTPS: SSE + POST\n(outbound only)"| API["api.anthropic.com\n/v1/code/sessions"]
   API <--> App["Claude app /\nclaude.ai/code"]
+  TR <-->|"ws://localhost/ws\n(only inside ThinkRail)"| Host["ThinkRail server"]
 ```
 
 | Part | Owns | May use |
 |---|---|---|
 | **entry** | Registers `/rc`, the footer indicator, and the pi lifecycle hooks; nothing else. | controller |
-| **controller** | The on/off state machine and the one bridge instance. Starts parts on connect, tears them down and archives the session on disconnect. | auth, outbound, inbound, dialogs, lib |
+| **controller** | The on/off state machine, the one bridge instance and the optional ThinkRail host. Starts parts on connect, tears them down and archives the session on disconnect. | auth, outbound, inbound, dialogs, host questions, ThinkRail host, lib |
 | **auth** | Reading the claude.ai OAuth token. | (filesystem only) |
 | **outbound mirror** | Translating pi's transcript and run state into wire messages: history replay, streaming, tool cards, `idle`/`running`/`requires_action`. | lib |
 | **inbound router** | Turning app input into pi actions: prompts, Stop, model switch. A reply that answers a pending dialog goes to the dialog broker first. | dialogs, lib |
 | **dialog broker** | Mirroring every `select`/`confirm`/`input`/`editor` dialog and settling it from whichever side answers first. | lib |
+| **host question cards** | Mirroring `ask_user_question` tool calls, which wait on their host's UI rather than on pi's dialogs, as the app's native question card, and mapping the app's answers to the tool's result shape. | lib |
+| **ThinkRail host** | The client for ThinkRail's local RPC: detection, session ownership, prompt / abort / answer-card calls, and workspace pushes. It knows nothing about the bridge. | (none) |
 | **vendor/claude-remote-lib** | The wire protocol only. It knows nothing about pi. | (none) |
 
 Each part is one file under `src/` (entry is `index.ts`). The pure pi → wire translation that
@@ -54,8 +59,9 @@ never import `entry`, and only the controller creates or destroys the bridge.
   the footer shows `RC ●`, and a widget above the editor shows the claude.ai/code link and QR code
   until the first app message arrives. The widget is a component, because pi caps string-list
   widgets at 10 lines.
-- **on → off**, by `/rc` → disconnect, a bridge failure, or pi's `session_shutdown` (quit, `/new`,
-  `/resume`, `/fork`, `/reload`). Off means: restore the original `ctx.ui` methods, archive the
+- **on → off**, by `/rc` → disconnect, a bridge failure, pi's `session_shutdown` (quit, `/new`,
+  `/resume`, `/fork`, `/reload`), or, inside ThinkRail, settling the chat's workspace (see
+  *ThinkRail host*). Off means: restore the original `ctx.ui` methods, archive the
   session (`POST /v1/code/sessions/{id}/archive`), stop the lib, and update the footer. Each step is
   best-effort, and none of them can throw into pi.
 - Nothing starts from the extension factory or from `session_start`. Remote Control is per-run and
@@ -85,8 +91,8 @@ the patches are what make containment hold:
   disconnect was never reported. `test/transport.test.ts` guards this; a mutation check confirmed the
   test fails on upstream's code.
 
-The other patches add fail-fast first open, `archive()`, outbound control-request types, and an
-`initialize` hook.
+The other patches add fail-fast first open, `archive()`, outbound control-request types, an
+`initialize` hook, and a bounded write flush in `stop()` so a final message isn't dropped.
 
 ### Outbound: pi's transcript is the source of truth
 
@@ -120,6 +126,7 @@ The other patches add fail-fast first open, `archive()`, outbound control-reques
   and templates run as if typed in pi. While pi is busy they are delivered with `deliverAs: "steer"`,
   the same as pressing Enter in pi's terminal mid-run. Image blocks pass through.
 - **Stop:** an `interrupt` control request → `ctx.abort()`.
+- **Inside ThinkRail**, prompts and Stop go through ThinkRail instead (see *ThinkRail host*).
 - **Model switch:** the `initialize` reply lists the current provider's available models as the
   app's picker choices (`value` = pi's model id). The app sends `set_model` only while its selection
   differs from the model the session last announced (see *Model sync*). That makes each `set_model`
@@ -181,6 +188,63 @@ tool-tied card ("bash: ls"), and Allow released the call.
 the editor), not a public API, so it has to be re-checked on pi upgrades. *Known gap:* dialogs
 opened from an extension's keyboard *shortcut* get a fresh UI object from pi. They are not wrapped
 and stay terminal-only.
+
+### Host question cards
+
+`ask_user_question` (ThinkRail's question tool) is not a pi dialog. Its `execute` waits on
+ThinkRail's own channel (`session.awaitToolResponse`), so the dialog broker never sees it. Before
+this part existed, a question asked under `/rc` never reached the app and the run hung. On
+`tool_execution_start` for that tool, the call is mirrored as the app's native `AskUserQuestion`
+card, tied to the tool call id:
+- every question and option is kept, headers are cut to 12 characters, and recommendations are
+  folded into option descriptions;
+- the app's `updatedInput.answers[question]` maps to ThinkRail's `AskUserQuestionResult`: an option
+  label → `option`, other text → `custom`, multi-select → `multi` with comma-joined labels (labels
+  containing commas are matched whole) and leftover text as `answer`; deny or no answers →
+  declined;
+- `tool_execution_end` before an app answer withdraws the card.
+
+Inside ThinkRail, the answer goes back with `session.respondToTool`, which is native and leaves the
+run running. Elsewhere, nothing outside the host's UI can answer the call, so the run is stopped and
+ThinkRail's answer envelope ("User has answered your questions: …") is sent as the next prompt.
+
+### ThinkRail host
+
+ThinkRail runs pi in-process and loads the user's pi packages, so `/rc` also runs inside ThinkRail
+chats. ThinkRail only releases a waiting question card for messages that come through its own
+composer path (`steerEntry` → `toolResponseWaiters.supersede()`), and `pi.sendUserMessage` bypasses
+that path. So inside ThinkRail, app input must go through ThinkRail. The SDK for ThinkRail
+extensions can't answer another tool's card or steer a chat, which rules it out. Instead `/rc`
+uses ThinkRail's local RPC, the same one its UI uses.
+
+- **Transport:** `ws://<host>:<port>/ws?client=…&protocol=0`. Requests are `{id, method, params}`,
+  replies are `{id, ok, result|error}`, and each reply is acknowledged with `{ack:[id]}`. There is no
+  auth and no handshake.
+- **Detection:** `THINKRAIL_DATA_DIR`, which the host sets in its own process. The port comes from
+  `THINKRAIL_PORT`, else the default 24242, tried on localhost, `[::1]` and 127.0.0.1.
+- **Ownership:** pi's session id *is* ThinkRail's chat id, and `session.getStats({sessionId})` must
+  succeed. Otherwise there is no host (plain pi, or another ThinkRail instance), and everything
+  takes the pi path.
+- **Methods:**
+  - `session.prompt`: a new turn when idle; when busy it steers and supersedes a waiting card.
+  - `session.abort`: Stop.
+  - `session.respondToTool`: answers a card.
+
+  If the host fails before delivery, each falls back to the pi path.
+- **Timeouts are not failures.** ThinkRail replies to `prompt` / `respondToTool` only when the run
+  ends, or after its 10 s acknowledgement window (`SEND_ACK_MS`). The client waits 30 s and treats a
+  timeout as "probably delivered": it never resends a prompt or stops the run after one. An earlier
+  10 s timeout raced the window and fell back to a second `sendUserMessage` ("Agent is already
+  processing", or a double send). Fallbacks decide `deliverAs` at send time.
+- **Settle ends `/rc`.** Every socket receives `workspace.updated` pushes; only those are parsed, by
+  prefix, because every chat's events are pushed too. An explicit Settle stamps
+  `settledOverride: "settled"` and `settledAt`. When it hits the workspace whose `worktreePath` is the
+  chat's directory, and `settledAt` is after `/rc` started, a closing note is sent and `/rc` turns
+  off. Auto-settling (a merged PR, dormancy) is computed in ThinkRail's UI and doesn't count.
+
+*Risks:* this is ThinkRail's internal, undocumented API. It was verified against ThinkRail v0.5.0
+and its source at v0.6-nightly (`packages/contracts/src/wsProtocol.ts`,
+`packages/server/src/host/`). A ThinkRail update can break it, and the pi path is the fallback.
 
 ## Invariants
 

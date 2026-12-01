@@ -20,3 +20,6 @@ Local patches, each marked `PATCH(pi-remote-claude)` in the source:
    `POST /v1/code/sessions/{id}/archive`).
 6. `bridge.ts`: a `BridgeOptions.initializeResponse` hook merges host fields (such as `models`) into
    the auto-acknowledged `initialize` reply.
+7. `transport.ts` / `bridge.ts`: `stop()` first flushes queued writes (bounded to 2 s) through
+   `CCRTransport.flush()`. Upstream dropped them on close, which lost a final message sent just
+   before stopping.

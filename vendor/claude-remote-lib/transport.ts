@@ -381,6 +381,17 @@ export class CCRTransport {
     return decodeJwtExpiry(this.getAuthToken())
   }
 
+  /**
+   * PATCH(pi-remote-claude): wait (bounded) until queued writes are posted, so a final message sent
+   * just before stop() still reaches the app. Upstream dropped the queue on close.
+   */
+  async flush(timeoutMs = 2_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs
+    while ((this.writeQueue.length > 0 || this.writeInFlight) && !this.closed && Date.now() < deadline) {
+      await sleep(25)
+    }
+  }
+
   close(): void {
     this.closed = true
     if (this.abortController) this.abortController.abort()

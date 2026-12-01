@@ -2,12 +2,55 @@
 // ThinkRail host adapter: when pi runs inside ThinkRail, talk to ThinkRail's local RPC so app input
 // takes ThinkRail's own paths (architecture → ThinkRail host). Undocumented internal API, verified
 // against ThinkRail v0.5.0.
+import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
 import type { ImageContent } from "@earendil-works/pi-ai";
 
 export const DEFAULT_PORT = 24242;
 const HOSTS = ["localhost", "[::1]", "127.0.0.1"];
 const CONNECT_TIMEOUT_MS = 3_000;
-const REQUEST_TIMEOUT_MS = 10_000;
+/**
+ * ThinkRail replies to `session.prompt` / `session.respondToTool` when the run they start finishes or
+ * after this acknowledgement window, whichever is first (`SEND_ACK_MS`, packages/server/src/host/ackSend.ts).
+ */
+export const HOST_ACK_WINDOW_MS = 10_000;
+export const REQUEST_TIMEOUT_MS = 30_000;
+
+/** The fields of ThinkRail's `Workspace` record (contracts/src/domain.ts) this adapter reads. */
+export type WorkspaceRecord = { id?: string; worktreePath?: string; settledOverride?: "settled" | "active"; settledAt?: number };
+
+const WORKSPACE_UPDATED_PREFIX = '{"channel":"workspace.updated"';
+
+/**
+ * The user settled this chat's workspace after `since`: an explicit Settle stamps `settledOverride`
+ * and `settledAt`. Automatic settling (merged PR, dormancy) is computed by ThinkRail's UI and is not
+ * a stamp, so it doesn't count.
+ */
+export function isSettledSince(ws: WorkspaceRecord, cwd: string, since: number): boolean {
+	return (
+		ws.settledOverride === "settled" &&
+		typeof ws.settledAt === "number" &&
+		ws.settledAt >= since &&
+		typeof ws.worktreePath === "string" &&
+		samePath(ws.worktreePath, cwd)
+	);
+}
+
+function samePath(a: string, b: string): boolean {
+	const real = (p: string) => {
+		try {
+			return realpathSync(p);
+		} catch {
+			return resolve(p);
+		}
+	};
+	return real(a) === real(b);
+}
+
+/** No reply in time. The request may still have been delivered, so callers must not resend it. */
+export class ThinkRailTimeout extends Error {
+	override name = "ThinkRailTimeout";
+}
 
 /** The slice of the WebSocket API this client uses (global in Bun and Node ≥ 22). */
 export interface RpcSocket {
@@ -35,6 +78,8 @@ export class ThinkRailHost {
 	private readonly pending = new Map<string, { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> }>();
 	private closed = false;
 	onClose: (() => void) | null = null;
+	/** `workspace.updated` pushes (every socket receives them). */
+	onWorkspaceUpdated: ((ws: WorkspaceRecord) => void) | null = null;
 
 	private constructor(
 		private readonly socket: RpcSocket,
@@ -90,7 +135,7 @@ export class ThinkRailHost {
 		return new Promise((resolve, reject) => {
 			const timer = setTimeout(() => {
 				this.pending.delete(id);
-				reject(new Error(`ThinkRail ${method} timed out`));
+				reject(new ThinkRailTimeout(`ThinkRail ${method} timed out`));
 			}, REQUEST_TIMEOUT_MS);
 			this.pending.set(id, { resolve, reject, timer });
 			try {
@@ -113,13 +158,24 @@ export class ThinkRailHost {
 	}
 
 	private onMessage(data: unknown): void {
+		const raw = String(data);
+		// The host pushes every chat's events to every socket; only parse what this adapter reads.
+		if (raw.startsWith('{"channel"')) {
+			if (!raw.startsWith(WORKSPACE_UPDATED_PREFIX) || !this.onWorkspaceUpdated) return;
+			try {
+				this.onWorkspaceUpdated((JSON.parse(raw) as { data: WorkspaceRecord }).data ?? {});
+			} catch {
+				// malformed push or a failing listener: ignore
+			}
+			return;
+		}
 		let msg: { id?: unknown; ok?: unknown; result?: unknown; error?: unknown };
 		try {
-			msg = JSON.parse(String(data));
+			msg = JSON.parse(raw);
 		} catch {
 			return;
 		}
-		if (typeof msg.id !== "string") return; // a push channel; not used
+		if (typeof msg.id !== "string") return;
 		const waiter = this.pending.get(msg.id);
 		if (!waiter) return;
 		this.pending.delete(msg.id);

@@ -34,7 +34,12 @@ In the app you can:
 - press Stop;
 - switch pi's model;
 - answer any pi dialog. Yes/no prompts use allow/deny cards, pick-one prompts use the native picker,
-  and text prompts are answered by replying. The first answer, from the terminal or the app, wins.
+  and text prompts are answered by replying. The first answer, from the terminal or the app, wins;
+- answer the agent's `ask_user_question` cards in the app's native question card.
+
+It also works in [ThinkRail](https://thinkrail.ai) chats, which run pi in-process. There, app
+messages, Stop and card answers go through ThinkRail itself, and settling the chat's workspace turns
+Remote Control off. This uses ThinkRail's undocumented local API (tested with v0.5.0).
 
 ## Debugging
 

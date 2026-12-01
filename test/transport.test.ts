@@ -50,6 +50,29 @@ describe("vendored CCRTransport (pi-remote-claude patches)", () => {
 	});
 });
 
+describe("vendored CCRTransport flush", () => {
+	it("flush() waits until a queued write is posted, so stop() can't drop a final message", async () => {
+		const posted: string[] = [];
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (url: string, init?: { body?: string }) => {
+				if (String(url).endsWith("/worker/events")) {
+					await new Promise(r => setTimeout(r, 50));
+					posted.push(String(init?.body));
+				}
+				return String(url).endsWith("/stream") ? new Response(new ReadableStream(), { status: 200 }) : new Response("{}");
+			}),
+		);
+		const t = transport(() => {});
+		await t.connect();
+		await t.write({ type: "result", subtype: "success" });
+		await t.flush();
+		t.close();
+		expect(posted).toHaveLength(1);
+		expect(posted[0]).toContain('"type":"result"');
+	});
+});
+
 async function connect(t: CCRTransport): Promise<string> {
 	return Promise.race([t.connect().then(() => "resolved"), new Promise<string>(r => setTimeout(() => r("hung"), 1000))]);
 }

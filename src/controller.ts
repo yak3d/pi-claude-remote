@@ -12,7 +12,7 @@ import { DialogBroker } from "./dialogs.js";
 import { type AskArgs, type AskResult, answerEnvelope, HostQuestions } from "./hostQuestions.js";
 import { InboundRouter, type ModelRef, resolveModel } from "./inbound.js";
 import { OutboundMirror, type ReplayEntry, type RunState } from "./outbound.js";
-import { ThinkRailHost } from "./thinkrail.js";
+import { isSettledSince, ThinkRailHost, ThinkRailTimeout } from "./thinkrail.js";
 
 export type RcState = "off" | "connecting" | "on";
 
@@ -49,6 +49,8 @@ export class RemoteControl {
 	private url: string | null = null;
 	/** Watches an app turn that may not start a model run (see closeAppTurnWhenIdle). */
 	private turnWatch: ReturnType<typeof setInterval> | null = null;
+	/** Counts model runs, so an app turn knows whether one started since its message arrived. */
+	private runsStarted = 0;
 	/** ThinkRail's RPC when pi runs inside ThinkRail (architecture → ThinkRail host), else null. */
 	private host: ThinkRailHost | null = null;
 	private readonly mirror: OutboundMirror;
@@ -136,7 +138,16 @@ export class RemoteControl {
 		const host = await ThinkRailHost.connect(ctx.sessionManager.getSessionId()).catch(() => null);
 		if (this.bridge !== bridge) return void host?.close();
 		this.host = host;
-		if (host) host.onClose = () => void (this.host === host && ((this.host = null), debug("host_lost")));
+		if (host) {
+			host.onClose = () => void (this.host === host && ((this.host = null), debug("host_lost")));
+			// Settling this chat's workspace in ThinkRail ends Remote Control (architecture → ThinkRail host).
+			const since = Date.now();
+			host.onWorkspaceUpdated = ws => {
+				if (this.host !== host || !isSettledSince(ws, ctx.cwd, since)) return;
+				this.mirror.notice("Remote Control ended: this workspace was settled in ThinkRail.");
+				void this.disconnect("Remote Control off: this workspace was settled.");
+			};
+		}
 		this.state = "on";
 		this.url = `https://claude.ai/code/${(bridge.id ?? "").replace(/^cse_/, "session_")}`;
 		debug("on", { session: bridge.id, title, host: host ? "thinkrail" : "pi" });
@@ -196,11 +207,16 @@ export class RemoteControl {
 	private onAppMessage(msg: SDKUserMessage): void {
 		this.ctx?.ui.setWidget(WIDGET_KEY, undefined);
 		const idle = this.ctx?.isIdle() ?? true;
+		const runsBefore = this.runsStarted;
 		const sent = this.inbound.onUserMessage(msg);
-		if (idle) void Promise.resolve(sent).finally(() => this.closeAppTurnWhenIdle());
+		// A run that started meanwhile closes the turn itself (its settle sends the `result`).
+		if (idle) void Promise.resolve(sent).finally(() => this.runsStarted === runsBefore && this.closeAppTurnWhenIdle());
 	}
 
-	/** App input enters through ThinkRail's composer path when hosted, else as a pi user message. */
+	/**
+	 * App input enters through ThinkRail's composer path when hosted, else as a pi user message. A
+	 * host timeout is NOT a failure: ThinkRail may have delivered the prompt, so it is never resent.
+	 */
 	private async sendToPi(content: string | (TextContent | ImageContent)[], options: { deliverAs?: "steer"; expandPromptTemplates: true }): Promise<void> {
 		const host = this.host;
 		if (host?.alive) {
@@ -211,9 +227,12 @@ export class RemoteControl {
 				return;
 			} catch (err) {
 				debug("host_prompt_failed", message(err));
+				if (err instanceof ThinkRailTimeout) return;
 			}
 		}
-		this.pi.sendUserMessage(content, options);
+		// Decide steer vs new turn now: pi's state may have changed while the host was tried.
+		const busy = !(this.ctx?.isIdle() ?? true);
+		this.pi.sendUserMessage(content, { expandPromptTemplates: options.expandPromptTemplates, ...(busy ? { deliverAs: "steer" as const } : {}) });
 	}
 
 	private interrupt(): void {
@@ -236,6 +255,8 @@ export class RemoteControl {
 				return;
 			} catch (err) {
 				debug("host_answer_failed", message(err));
+				// The answer may have landed; stopping the run now could discard it.
+				if (err instanceof ThinkRailTimeout) return;
 			}
 		}
 		const ctx = this.ctx;
@@ -245,7 +266,7 @@ export class RemoteControl {
 		while (!ctx.isIdle() && Date.now() < deadline) await new Promise(r => setTimeout(r, 100));
 		const text = answerEnvelope(args, result);
 		this.mirror.expectEcho(text);
-		this.pi.sendUserMessage(text);
+		this.pi.sendUserMessage(text, ctx.isIdle() ? undefined : { deliverAs: "followUp" });
 		debug("answered", "fallback");
 	}
 
@@ -268,6 +289,7 @@ export class RemoteControl {
 
 	/** A model run started: its own settle closes the app turn. */
 	agentStarted(): void {
+		this.runsStarted++;
 		this.stopTurnWatch();
 	}
 

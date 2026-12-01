@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-import { describe, expect, it } from "vitest";
-import { type RpcSocket, ThinkRailHost, thinkRailEndpoints } from "../src/thinkrail.js";
+import { describe, expect, it, vi } from "vitest";
+import { HOST_ACK_WINDOW_MS, isSettledSince, REQUEST_TIMEOUT_MS, type RpcSocket, ThinkRailHost, ThinkRailTimeout, thinkRailEndpoints } from "../src/thinkrail.js";
 
 /** A fake ThinkRail /ws endpoint: welcome push on open, replies via `handle`, records acks. */
 class FakeHost {
@@ -50,7 +50,31 @@ describe("thinkRailEndpoints", () => {
 	});
 });
 
+describe("isSettledSince", () => {
+	const cwd = process.cwd();
+	it("is true only for an explicit settle of this chat's worktree after /rc started", () => {
+		expect(isSettledSince({ worktreePath: cwd, settledOverride: "settled", settledAt: 200 }, cwd, 100)).toBe(true);
+		expect(isSettledSince({ worktreePath: `${cwd}/.`, settledOverride: "settled", settledAt: 200 }, cwd, 100)).toBe(true);
+		expect(isSettledSince({ worktreePath: cwd, settledOverride: "settled", settledAt: 50 }, cwd, 100)).toBe(false);
+		expect(isSettledSince({ worktreePath: cwd, settledOverride: "active", settledAt: 200 }, cwd, 100)).toBe(false);
+		expect(isSettledSince({ worktreePath: "/elsewhere", settledOverride: "settled", settledAt: 200 }, cwd, 100)).toBe(false);
+		expect(isSettledSince({ worktreePath: cwd }, cwd, 100)).toBe(false);
+	});
+});
+
 describe("ThinkRailHost", () => {
+	it("delivers workspace.updated pushes and ignores other channels", async () => {
+		let socket!: RpcSocket;
+		const fake = new FakeHost(ours);
+		const host = await ThinkRailHost.connect("s1", { endpoints: ["ws://x/ws"], socket: url => (socket = fake.socket(url)) });
+		const seen: unknown[] = [];
+		host!.onWorkspaceUpdated = ws => seen.push(ws);
+		socket.onmessage?.({ data: JSON.stringify({ channel: "pi.event", data: { huge: true } }) });
+		socket.onmessage?.({ data: JSON.stringify({ channel: "workspace.updated", data: { id: "w1", settledOverride: "settled" } }) });
+		expect(seen).toEqual([{ id: "w1", settledOverride: "settled" }]);
+		host!.close();
+	});
+
 	it("connects only to the host that owns the session, and acknowledges replies", async () => {
 		const fake = new FakeHost(ours);
 		const host = await ThinkRailHost.connect("s1", { endpoints: ["ws://x/ws"], socket: fake.socket });
@@ -76,6 +100,29 @@ describe("ThinkRailHost", () => {
 		});
 		expect(host).not.toBeNull();
 		host!.close();
+	});
+
+	it("waits past ThinkRail's acknowledgement window, and marks a late reply as a timeout, not a failure", async () => {
+		expect(REQUEST_TIMEOUT_MS).toBeGreaterThan(HOST_ACK_WINDOW_MS);
+		const silent = new FakeHost(ours);
+		const host = await ThinkRailHost.connect("s1", { endpoints: ["ws://x/ws"], socket: silent.socket });
+		vi.useFakeTimers();
+		try {
+			// Swallow the reply so the request can only time out.
+			(host as unknown as { onMessage: () => void }).onMessage = () => {};
+			const prompt = host!.prompt("long run");
+			const settled = prompt.then(
+				() => "resolved",
+				err => err,
+			);
+			await vi.advanceTimersByTimeAsync(HOST_ACK_WINDOW_MS + 1);
+			expect(await Promise.race([settled, Promise.resolve("pending")])).toBe("pending");
+			await vi.advanceTimersByTimeAsync(REQUEST_TIMEOUT_MS);
+			expect(await settled).toBeInstanceOf(ThinkRailTimeout);
+		} finally {
+			vi.useRealTimers();
+			host!.close();
+		}
 	});
 
 	it("rejects pending and future requests once the connection closes", async () => {
